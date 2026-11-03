@@ -1281,195 +1281,67 @@ async def execute_bypass_job(job_id: str) -> Dict[str, Any]:
     except Exception as e:
         _trace("DIRECT", f"Pre-check direct bypass exception: {e}")
 
-    if not engine.userbot or not engine.userbot_connected:
-        job["state"] = JobState.FAILED
-        job["error"] = "Telethon Userbot is offline. Please configure TELEGRAM_SESSION, TELEGRAM_API_ID, and TELEGRAM_API_HASH in your hosting settings (.env)."
-        logger.warning(f"⚠️ Bypass job {job_id} aborted: Telethon Userbot is not connected.")
-        return {
-            "status": False,
-            "developer": DEVELOPER,
-            "message": job["error"],
-            "response_ms": "0ms"
-        }
 
-    # Provider Selection & Modder Policy:
-    # DZHQ Bot (@DZHQ_BypassBot) only operates in authorized groups (modder restriction, DM is disabled).
-    has_dzhq_group = bool(engine.dzhq_group_entity or DZHQ_GROUP)
-    is_alex_favored = any(k in target_url.lower() for k in ("urlking", "monteolympus", "alex", "shortx"))
+    # ============================================================
+    # INDEPENDENT BYPASS ENGINE (No external bots)
+    # ============================================================
+    job["state"] = JobState.PROCESSING
+    job["provider"] = "local_engine"
+    job["status_msg"] = "Processing with local bypass engine..."
+    last_error_detail = "Unable to bypass this link. It may require human verification or is not supported."
 
-    if not has_dzhq_group:
-        # Without an authorized group, DZHQ cannot be used (modders allow only group execution).
-        # Fall back directly to Alex DM without wasting timeout on DZHQ.
-        _trace("ENGINE", "DZHQ group is not configured (DZHQ bot modders require authorized group). Using Alex DM.")
-        primary_provider = "alex_dm"
-        fallback_provider = None
-    elif is_alex_favored:
-        primary_provider = "alex_dm"
-        fallback_provider = "dzhq"
-    else:
-        primary_provider = "dzhq"
-        fallback_provider = "alex_dm"
-
-    providers_to_try = [p for p in (primary_provider, fallback_provider) if p]
-    last_error_detail = None
-
-    for current_provider in providers_to_try:
-        job["provider"] = current_provider
-        job["state"] = JobState.PROCESSING
-        job["event"].clear()
-        job["last_activity_ts"] = time.time()
-
-        _trace("ENGINE", f"Executing job {job_id} on {current_provider}")
-
-        try:
-            if current_provider == "dzhq":
-                group_target = engine.dzhq_group_entity if engine.dzhq_group_entity else DZHQ_GROUP
-                if not group_target:
-                    _trace("ENGINE", "Skipping DZHQ: group not configured. DZHQ bot modders require an authorized group.")
-                    last_error_detail = "DZHQ bot requires an authorized Telegram group (modder restriction). Set MANUAL_DZHQ_GROUP in bot.py."
-                    continue
-
-                clean_target = sanitize_and_validate_outbound_link(target_url)
-                if not clean_target:
-                    last_error_detail = "Invalid target URL format (only valid web/domain links allowed)."
-                    continue
-
-                sent, send_err = await safe_telethon_send(group_target, f"/b {clean_target}", enforce_link_safety=False)
-                if not sent or send_err:
-                    _trace("ENGINE", f"DZHQ group send failed: {send_err}")
-                    last_error_detail = f"Could not send to DZHQ group: {send_err}"
-                    continue
-                job["dzhq_sent_id"] = sent.id
-                _trace("ENGINE", f"Sent /b {clean_target} to DZHQ group (msg id {sent.id})")
-
-            elif current_provider == "alex_dm":
-                clean_target = sanitize_and_validate_outbound_link(target_url)
-                if not clean_target:
-                    last_error_detail = "Invalid target URL format. Alex Bypass Bot strictly accepts links starting with http://, https://, or domain/path."
-                    continue
-
-                with engine.alex_queue_lock:
-                    engine.alex_dm_queue.append(job_id)
-
-                sent, send_err = await safe_telethon_send(ALEX_BOT, clean_target, enforce_link_safety=True)
-                if not sent or send_err:
-                    with engine.alex_queue_lock:
-                        if engine.alex_dm_queue and engine.alex_dm_queue[0] == job_id:
-                            engine.alex_dm_queue.pop(0)
-                    _trace("ENGINE", f"Alex DM send failed: {send_err}")
-                    last_error_detail = f"Could not send to {ALEX_BOT}: {send_err}"
-                    continue
-                job["alex_sent_id"] = sent.id
-                _trace("ENGINE", f"Sent {clean_target} to {ALEX_BOT} in DM (msg id {sent.id})")
-
-            provider_timeout = ALEX_DM_TIMEOUT_SEC if current_provider == "alex_dm" else BYPASS_IDLE_TIMEOUT_SEC
-            while time.time() - t0 < MAX_BYPASS_TIMEOUT_SEC:
-                now = time.time()
-                if now - job["last_activity_ts"] > provider_timeout:
-                    _trace("ENGINE", f"Provider {current_provider} idle timeout ({provider_timeout}s)")
-                    last_error_detail = f"Provider {current_provider} timed out after {provider_timeout}s without response"
-                    break
-
-                try:
-                    await asyncio.wait_for(asyncio.shield(job["event"].wait()), timeout=1.0)
-                except asyncio.TimeoutError:
-                    pass
-
-                if job["state"] in (JobState.RESULT_FOUND, JobState.FAILED):
-                    break
-
-            if job["state"] == JobState.RESULT_FOUND and job.get("final_url"):
-                duration_ms = int((time.time() - t0) * 1000)
-                engine.total_bypasses += 1
-                engine.successful_bypasses += 1
-
-                user_id_val = job.get("user_id")
-                first_name_val = job.get("first_name") or "User"
-                first_name_esc = html.escape(str(first_name_val))
-
-                if user_id_val:
-                    user_mention = f'<a href="tg://user?id={user_id_val}">{first_name_esc}</a> [<code>{user_id_val}</code>]'
-                else:
-                    user_mention = f"<code>{first_name_esc}</code>"
-
-                log_entry = (
-                    f"✅ <b>Bypass Success</b>\n"
-                    f"• User: {user_mention}\n"
-                    f"• Provider: <code>{current_provider.upper()}</code>\n"
-                    f"• Time: <code>{duration_ms}ms</code>\n"
-                    f"• Original: {job['url']}\n"
-                    f"• Destination: {job['final_url']}"
-                )
-                asyncio.create_task(engine.log_to_owner(log_entry, reply_markup=build_owner_log_markup(user_id_val, job['url'], job['final_url'])))
-
-                return {
-                    "status": True,
-                    "developer": DEVELOPER,
-                    "response_ms": f"{duration_ms}ms",
-                    "source": current_provider,
-                    "url": job["final_url"],
-                    "links": {
-                        "original": job["url"],
-                        "bypassed": job["final_url"]
-                    }
-                }
-            elif job["state"] == JobState.FAILED and job.get("error"):
-                last_error_detail = job.get("error")
-
-        except Exception as e:
-            _trace("ENGINE", f"Provider {current_provider} send error: {e}")
-            logger.error(f"❌ Failed to send message to {current_provider}: {e}")
-            last_error_detail = f"Could not send message to {current_provider}: {e}"
-
-        _trace("ENGINE", f"Primary {current_provider} did not resolve. Attempting fallback.")
-
-    # Final fallback attempt using direct unshortener / redirect extractor
     try:
-        deep_res = await fast_direct_bypass(target_url)
-        if deep_res and is_valid_bypassed_destination(deep_res, target_url):
+        from bypass_engine import bypass as local_bypass
+
+        result_url = await local_bypass(target_url, timeout_sec=40)
+
+        if result_url and is_valid_bypassed_destination(result_url, target_url):
             duration_ms = int((time.time() - t0) * 1000)
             engine.total_bypasses += 1
             engine.successful_bypasses += 1
             job["state"] = JobState.RESULT_FOUND
-            job["final_url"] = deep_res
-            job["provider"] = "direct_resolver"
+            job["final_url"] = result_url
+            job["provider"] = "local_engine"
 
             user_id_val = job.get("user_id")
             first_name_val = job.get("first_name") or "User"
             first_name_esc = html.escape(str(first_name_val))
             user_mention = f'<a href="tg://user?id={user_id_val}">{first_name_esc}</a> [<code>{user_id_val}</code>]' if user_id_val else f"<code>{first_name_esc}</code>"
+
             log_entry = (
-                f"✅ <b>Bypass Success (Deep Direct Resolver v4.0)</b>\n"
+                f"✅ <b>Bypass Success (Local Engine)</b>\n"
                 f"• User: {user_mention}\n"
-                f"• Provider: <code>DIRECT_DEEP</code>\n"
+                f"• Provider: <code>LOCAL_ENGINE</code>\n"
                 f"• Time: <code>{duration_ms}ms</code>\n"
                 f"• Original: {target_url}\n"
-                f"• Destination: {deep_res}"
+                f"• Destination: {result_url}"
             )
-            asyncio.create_task(engine.log_to_owner(log_entry, reply_markup=build_owner_log_markup(user_id_val, target_url, deep_res)))
+            asyncio.create_task(engine.log_to_owner(log_entry, reply_markup=build_owner_log_markup(user_id_val, target_url, result_url)))
 
             return {
                 "status": True,
                 "developer": DEVELOPER,
                 "response_ms": f"{duration_ms}ms",
-                "source": "direct_resolver",
-                "url": deep_res,
+                "source": "local_engine",
+                "url": result_url,
                 "links": {
                     "original": target_url,
-                    "bypassed": deep_res
+                    "bypassed": result_url
                 }
             }
-    except Exception:
-        pass
+        else:
+            last_error_detail = "Local engine could not extract destination. Link may require captcha / human verification or is unsupported."
+    except Exception as e:
+        last_error_detail = f"Local engine error: {str(e)[:120]}"
+        _trace("LOCAL", f"Local bypass exception: {e}")
 
+    # Failed
     duration_ms = int((time.time() - t0) * 1000)
     engine.total_bypasses += 1
     engine.failed_bypasses += 1
     job["state"] = JobState.FAILED
 
-    clean_err = last_error_detail or "Unable to bypass this link with active providers."
-    if "unable to bypass" in clean_err.lower():
-        clean_err = "Unable to bypass this link with active providers. The shortener domain is either unsupported, expired, or requires interactive captcha."
+    clean_err = last_error_detail
 
     user_id_val = job.get("user_id")
     first_name_val = job.get("first_name") or "User"
@@ -1495,6 +1367,7 @@ async def execute_bypass_job(job_id: str) -> Dict[str, Any]:
         "message": clean_err,
         "response_ms": f"{duration_ms}ms"
     }
+
 
 # ══════════════════════════════════════════════════════════════
 #  CUSTOM REPLY TEXT / QUOTE PATCH (ZERO-ERROR RESILIENT)
